@@ -1,0 +1,11 @@
+{
+  "name": "bjerre-io",
+  "owner": { "name": "bjerre-io", "url": "https://git.bjerre.io/bjerre-io" },
+  "plugins": [
+    {
+      "name": "docver",
+      "source": "./plugins/docver",
+      "description": "Link a repo to its docver doc set and its beads (bd), and tell agents how to work them."
+    }
+  ]
+}

@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""docver-init: the plumbing of /docver:init (docver set, changes/project-onboarding.md).
+
+  docver-init status [--brief] [--json]   what's set up in this repo, read-only
+  docver-init beads <database> <prefix>   database on the Dolt server, bd init, clean .beads/
+  docver-init link <set>[,<set>...] [--database D --prefix P] [--transcripts on|index|off]
+                                          write .docver.yaml
+  docver-init agents                      write or refresh the docver block in AGENTS.md
+
+Every command checks first and does only what's missing, so running it again is safe.
+Nothing here talks to docver: the skill does that through the docs MCP. Connection
+settings come from git config (global): docver.doltUser (your Dolt account, e.g. dan)
+and docver.doltSsh (the ssh name of the Dolt host, default db-1); host and port come
+from the beads credentials file (~/.config/beads/credentials).
+"""
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+WEB = "https://design.bjerre.io"
+CONFIG = ".docver.yaml"
+BEGIN, END = "<!-- docver:begin -->", "<!-- docver:end -->"
+NAME = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+PREFIX = re.compile(r"^[a-z][a-z0-9]{0,9}$")
+SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+
+def die(msg, code=1):
+    print(f"docver-init: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def run(args, cwd=None, env=None, timeout=60, check=True):
+    p = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+    if check and p.returncode != 0:
+        die(f"{' '.join(args[:3])}: {(p.stderr or p.stdout).strip().splitlines()[-1:] or p.returncode}")
+    return p
+
+
+def git(*args, cwd=None):
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def root():
+    r = git("rev-parse", "--show-toplevel")
+    if not r:
+        die("not in a git repository")
+    return Path(r)
+
+
+# --- .docver.yaml: a small, fixed shape, written by `link` ----------------------
+
+def read_config(repo):
+    """sets: [a, b] / beads: {database, prefix} / transcripts: on|index|off / needs: [..]"""
+    f = repo / CONFIG
+    if not f.exists():
+        return None
+    cfg, section = {}, None
+    for line in f.read_text().splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = re.match(r"^(\s*)([A-Za-z_]+):\s*(.*?)\s*$", line)
+        if not m:
+            continue
+        indent, key, val = m.groups()
+        val = val.split(" #")[0].strip()
+        if indent and section:
+            cfg.setdefault(section, {})[key] = val.strip("\"'")
+            continue
+        section = None
+        if val == "":
+            section = key
+        elif val.startswith("["):
+            cfg[key] = [v.strip().strip("\"'") for v in val.strip("[]").split(",") if v.strip()]
+        else:
+            cfg[key] = val.strip("\"'")
+    return cfg
+
+
+def write_config(repo, cfg):
+    lines = ["# This repo's design docs and work tracking (docver: changes/project-onboarding.md).",
+             "# Written by docver-init; the doc set's docver.yaml names this repo back.",
+             f"sets: [{', '.join(cfg['sets'])}]"]
+    if cfg.get("beads"):
+        lines += ["beads:", f"  database: {cfg['beads']['database']}", f"  prefix: {cfg['beads']['prefix']}"]
+    if cfg.get("needs"):
+        lines.append(f"needs: [{', '.join(cfg['needs'])}]")
+    lines.append(f"transcripts: {cfg.get('transcripts', 'on')}")
+    text = "\n".join(lines) + "\n"
+    f = repo / CONFIG
+    if f.exists() and f.read_text() == text:
+        return False
+    f.write_text(text)
+    return True
+
+
+# --- beads ------------------------------------------------------------------------
+
+def beads_meta(repo):
+    f = repo / ".beads" / "metadata.json"
+    try:
+        return json.loads(f.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def dolt_server():
+    """host, port from the beads credentials file's first section."""
+    cred = Path(os.environ.get("BEADS_CREDENTIALS_FILE", Path.home() / ".config/beads/credentials"))
+    try:
+        for line in cred.read_text().splitlines():
+            m = re.match(r"^\[(.+):(\d+)\]$", line.strip())
+            if m:
+                return m.group(1), int(m.group(2)), cred
+    except OSError:
+        pass
+    return None, None, cred
+
+
+def password(cred, host, port):
+    sec = None
+    for line in cred.read_text().splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            sec = s
+        elif sec == f"[{host}:{port}]" and s.startswith("password"):
+            return s.split("=", 1)[1].strip()
+    return None
+
+
+def reachable(host, port, timeout=3):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def bd(repo, *args, timeout=30):
+    try:
+        p = subprocess.run(["bd", *args], cwd=repo, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode != 0:
+        return None
+    out = p.stdout
+    i = min([j for j in (out.find("["), out.find("{")) if j >= 0] or [0])
+    try:
+        return json.loads(out[i:])
+    except ValueError:
+        return None
+
+
+# --- AGENTS.md block --------------------------------------------------------------
+
+def agents_block(cfg):
+    home = cfg["sets"][0]
+    others = cfg["sets"][1:]
+    sets = f"doc set `{home}`" + (f" (also {', '.join(f'`{s}`' for s in others)})" if others else "")
+    lines = [BEGIN,
+             "## Design docs and work tracking",
+             f"- The why lives in docver, {sets} (docs MCP; {WEB}/s/{home}).",
+             "  Read the relevant spec before changing behaviour; changes are described in",
+             "  `changes/` documents before they're built.",
+             ]
+    b = cfg.get("beads")
+    if b:
+        lines += [
+            f"- The work lives in beads (`bd`, database `{b['database']}`, prefix `{b['prefix']}`). Start with `bd ready`.",
+            "- Working a bead: follow the docs MCP prompt `bead_workflow` (claim, resolve_ref,",
+            "  read the section, check it hasn't changed, work, close).",
+            f"- New work found on the way: `bd create --deps discovered-from:<id> --spec-id docver:{home}/<path>#<section>`.",
+            "- Planning: beads come from change documents, never by copying spec text into",
+            "  them. A bead points; the document explains.",
+        ]
+    lines += ["- Generated by docver-init (`/docver:init`); edit outside the markers.", END]
+    return "\n".join(lines) + "\n"
+
+
+def write_agents(repo, cfg):
+    f = repo / "AGENTS.md"
+    block = agents_block(cfg)
+    text = f.read_text() if f.exists() else "# Notes for coding agents\n"
+    if BEGIN in text and END in text:
+        a, rest = text.split(BEGIN, 1)
+        _, b = rest.split(END, 1)
+        new = a + block.rstrip("\n") + b
+    else:
+        new = text.rstrip("\n") + "\n\n" + block
+    changed = new != text
+    if changed:
+        f.write_text(new)
+    claude = repo / "CLAUDE.md"
+    note = ""
+    if not claude.exists():
+        claude.write_text("@AGENTS.md\n")
+        changed, note = True, "created CLAUDE.md (@AGENTS.md)"
+    elif "@AGENTS.md" not in claude.read_text():
+        note = "CLAUDE.md doesn't include @AGENTS.md: Claude Code won't read the block; add the line"
+    return changed, note
+
+
+# --- status -----------------------------------------------------------------------
+
+def status(brief=False, as_json=False):
+    repo = root()
+    cfg = read_config(repo)
+    meta = beads_meta(repo)
+    host, port, cred = dolt_server()
+    if meta:
+        host, port = meta.get("dolt_server_host", host), meta.get("dolt_server_port", port)
+
+    if brief:  # SessionStart: a few lines of context, nothing when the repo isn't linked
+        if not cfg or not cfg.get("sets"):
+            return
+        home = cfg["sets"][0]
+        b = cfg.get("beads") or {}
+        print(f"docver: doc set {home} ({WEB}/s/{home})" + (f"; beads {b.get('prefix')} in database {b.get('database')}" if b else ""))
+        if b and meta:
+            if not (host and reachable(host, port, 2)):
+                print("beads: the Dolt server isn't reachable (Nebula up?)")
+                return
+            ready = bd(repo, "ready", "--json", "--limit", "5", timeout=10) or []
+            busy = bd(repo, "list", "--status", "in_progress", "--json", timeout=10) or []
+            if isinstance(ready, list):
+                head = ", ".join(f"{r.get('id')} \"{r.get('title')}\"" for r in ready[:3])
+                print(f"ready: {len(ready)}{'+' if len(ready) == 5 else ''} beads" + (f" ({head})" if head else ""))
+            if isinstance(busy, list) and busy:
+                print("in progress: " + ", ".join(f"{r.get('id')} ({r.get('assignee') or '?'})" for r in busy[:3]))
+        print("Work beads with the docs MCP prompt bead_workflow; AGENTS.md has this repo's rules.")
+        return
+
+    rows = []
+
+    def row(what, state, detail=""):
+        rows.append({"check": what, "state": state, "detail": detail})
+
+    origin = git("remote", "get-url", "origin", cwd=repo)
+    row("git", "ok", f"{repo.name}, origin {origin or 'none'}")
+    if cfg is None:
+        row(".docver.yaml", "missing", "not linked to a doc set")
+    elif not cfg.get("sets"):
+        row(".docver.yaml", "broken", "names no sets")
+    else:
+        row(".docver.yaml", "ok", f"sets {', '.join(cfg['sets'])}; transcripts {cfg.get('transcripts', 'on')}")
+    b = (cfg or {}).get("beads")
+    if meta is None:
+        row("beads", "missing", "no .beads/")
+    else:
+        db = meta.get("dolt_database")
+        mode = meta.get("dolt_mode")
+        bad = mode != "server" or (b and b.get("database") != db)
+        row("beads", "broken" if bad else "ok",
+            f"database {db} on {meta.get('dolt_server_host')}:{meta.get('dolt_server_port')} ({mode})"
+            + (f"; .docver.yaml says {b.get('database')}" if b and b.get("database") != db else ""))
+        conf = (repo / ".beads" / "config.yaml")
+        if conf.exists() and re.search(r"^sync:\s*\n\s+remote:", conf.read_text(), re.M):
+            row("beads sync remote", "broken", "sync.remote set: bd dolt push would push into the git remote; docver-init beads removes it")
+    have_bd = run(["bd", "version"], check=False) if shutil_which("bd") else None
+    row("bd", "ok" if have_bd and have_bd.returncode == 0 else "missing",
+        (have_bd.stdout.strip().splitlines() or [""])[0] if have_bd else "not on PATH (nix profile add .#beads in app_deploy)")
+    if host:
+        row("Dolt server", "ok" if reachable(host, port) else "broken", f"{host}:{port}" + ("" if reachable(host, port) else " unreachable (Nebula?)"))
+    else:
+        row("Dolt server", "missing", f"no server in {cred}")
+    user = git("config", "--global", "docver.doltUser")
+    row("Dolt account", "ok" if user else "missing", user or "git config --global docver.doltUser <name>")
+    agents = repo / "AGENTS.md"
+    text = agents.read_text() if agents.exists() else ""
+    if BEGIN in text:
+        current = cfg and cfg.get("sets") and agents_block(cfg).strip() in text
+        row("AGENTS.md block", "ok" if current else "stale", "" if current else "docver-init agents refreshes it")
+    else:
+        row("AGENTS.md block", "missing", "")
+    claude = repo / "CLAUDE.md"
+    if claude.exists() and "@AGENTS.md" not in claude.read_text():
+        row("CLAUDE.md", "broken", "doesn't include @AGENTS.md")
+    secrets = (repo / "secrets").is_dir() or (repo / ".sops.yaml").exists()
+    if secrets and (cfg or {}).get("transcripts", "on") == "on":
+        row("transcripts", "broken", "this repo holds secrets: use transcripts: index")
+
+    if as_json:
+        print(json.dumps({"repo": str(repo), "config": cfg, "holds_secrets": secrets, "checks": rows}, indent=1))
+        return
+    w = max(len(r["check"]) for r in rows)
+    for r in rows:
+        print(f"{r['check']:<{w}}  {r['state']:<7}  {r['detail']}")
+
+
+def shutil_which(cmd):
+    from shutil import which
+    return which(cmd)
+
+
+# --- commands that change things --------------------------------------------------
+
+def cmd_beads(database, prefix):
+    if not NAME.match(database):
+        die("database: letters, digits and _ only (at most 64)", 2)
+    if not PREFIX.match(prefix):
+        die("prefix: a lowercase letter, then letters and digits (at most 10)", 2)
+    repo = root()
+    meta = beads_meta(repo)
+    if meta:
+        if meta.get("dolt_database") != database:
+            die(f".beads/ uses database {meta.get('dolt_database')}, not {database}: fix it by hand")
+        print(f"beads: set up already (database {database})")
+    else:
+        host, port, cred = dolt_server()
+        user = git("config", "--global", "docver.doltUser")
+        if not host:
+            die(f"no Dolt server in {cred}: run scripts/beads-db in app_deploy once, or add the [host:port] section")
+        if not user:
+            die("set your Dolt account: git config --global docver.doltUser <name>")
+        if not shutil_which("bd"):
+            die("bd not on PATH: nix profile add .#beads in app_deploy")
+        if not reachable(host, port):
+            die(f"the Dolt server {host}:{port} isn't reachable (Nebula up?)")
+        ssh = git("config", "--global", "docver.doltSsh") or "db-1"
+        p = run(["ssh", ssh, "sudo", "dolt-provision", database], check=False, timeout=60)
+        if p.returncode != 0:
+            die(f"ssh {ssh} sudo dolt-provision {database}: {(p.stderr or p.stdout).strip()}")
+        print(p.stdout.strip())
+        pw = password(cred, host, port)
+        if not pw:
+            die(f"no password for [{host}:{port}] in {cred}")
+        env = dict(os.environ, BEADS_DOLT_PASSWORD=pw)
+        run(["bd", "init", "--server", "--external", "--server-host", host, "--server-port", str(port),
+             "--server-user", user, "--database", database, "--prefix", prefix, "--quiet",
+             "--skip-agents", "--skip-hooks"], cwd=repo, env=env, timeout=180)
+        run(["bd", "metrics", "off"], cwd=repo, check=False)
+        print(f"beads: database {database}, prefix {prefix}, on {host}:{port}")
+    conf = repo / ".beads" / "config.yaml"
+    if conf.exists():
+        t = conf.read_text()
+        t2 = re.sub(r"\nsync:\n(?:[ \t]+.*\n?)+", "\n", t)
+        if t2 != t:
+            conf.write_text(t2)
+            print("beads: removed sync.remote (beads live on the Dolt server, not in git)")
+
+
+def cmd_link(sets, database=None, prefix=None, transcripts=None):
+    repo = root()
+    sets = [s.strip() for s in sets.split(",") if s.strip()]
+    if not sets or not all(SLUG.match(s) for s in sets):
+        die("sets: doc set slugs, comma-separated", 2)
+    cfg = read_config(repo) or {}
+    cfg["sets"] = sets
+    meta = beads_meta(repo)
+    if database or meta:
+        db = database or meta.get("dolt_database")
+        pf = prefix or (cfg.get("beads") or {}).get("prefix")
+        if not pf:
+            out = run(["bd", "config", "get", "issue_prefix"], cwd=repo, check=False).stdout.strip().splitlines()
+            pf = out[-1].strip() if out else None
+        if not (pf and PREFIX.match(pf)):
+            die("give --prefix")
+        cfg["beads"] = {"database": db, "prefix": pf}
+    if transcripts:
+        if transcripts not in ("on", "index", "off"):
+            die("transcripts: on, index or off", 2)
+        cfg["transcripts"] = transcripts
+    elif "transcripts" not in cfg:
+        secrets = (repo / "secrets").is_dir() or (repo / ".sops.yaml").exists()
+        cfg["transcripts"] = "index" if secrets else "on"
+    changed = write_config(repo, cfg)
+    print(f"{CONFIG}: {'written' if changed else 'unchanged'} (sets {', '.join(sets)})")
+
+
+def cmd_agents():
+    repo = root()
+    cfg = read_config(repo)
+    if not cfg or not cfg.get("sets"):
+        die(f"no {CONFIG}: run docver-init link first")
+    changed, note = write_agents(repo, cfg)
+    print(f"AGENTS.md: {'block written' if changed else 'block up to date'}")
+    if note:
+        print(note)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    cmd, args = argv[0], argv[1:]
+    if cmd == "status":
+        status(brief="--brief" in args, as_json="--json" in args)
+    elif cmd == "beads" and len(args) == 2:
+        cmd_beads(*args)
+    elif cmd == "link" and args:
+        opts = dict(zip(args[1::2], args[2::2]))
+        cmd_link(args[0], opts.get("--database"), opts.get("--prefix"), opts.get("--transcripts"))
+    elif cmd == "agents" and not args:
+        cmd_agents()
+    else:
+        die("usage: docver-init status [--brief] [--json] | beads <database> <prefix> | link <sets> [--database D --prefix P --transcripts T] | agents", 2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

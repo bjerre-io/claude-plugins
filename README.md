@@ -1,0 +1,14 @@
+# claude-plugins
+
+A Claude Code plugin marketplace for the bjerre.io projects.
+
+```
+/plugin marketplace add https://git.bjerre.io/bjerre-io/claude-plugins.git
+/plugin install docver@bjerre-io
+```
+
+| Plugin | What it does |
+| --- | --- |
+| `docver` | `/docver:init` in any repo: link it to its [docver](https://design.bjerre.io) doc set, set up beads (`bd`) on the Dolt server, write the AGENTS.md block that tells agents how to work. Design: docver set, `changes/project-onboarding.md` |
+
+The docver plugin needs the docs MCP server (`https://api.bjerre.io/mcp/docs`) configured in Claude Code, and for beads, Nebula and `bd` (the fleet's version: `nix profile add .#beads` in app_deploy).

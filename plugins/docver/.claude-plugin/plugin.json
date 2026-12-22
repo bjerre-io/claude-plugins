@@ -1,0 +1,8 @@
+{
+  "name": "docver",
+  "version": "0.1.0",
+  "description": "Land in a repo, link it to its docver doc set, set up beads on the fleet's Dolt server, and write the agent instructions (/docver:init).",
+  "author": { "name": "bjerre-io" },
+  "license": "MIT",
+  "homepage": "https://git.bjerre.io/bjerre-io/claude-plugins"
+}

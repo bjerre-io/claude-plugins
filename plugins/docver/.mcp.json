@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "docs": {
+      "type": "http",
+      "url": "https://api.bjerre.io/mcp/docs",
+      "oauth": { "clientId": "claude-code-docs", "callbackPort": 33418 }
+    }
+  }
+}
