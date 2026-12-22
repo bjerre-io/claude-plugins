@@ -63,8 +63,8 @@ again on a linked repo is how you repair or refresh it.
 8. **Report.** One short list: the set (with its link, https://design.bjerre.io/s/<set>),
    database and prefix, what was created or changed, and the files to commit
    (`.docver.yaml`, `.beads/` config, AGENTS.md, CLAUDE.md). Don't commit unless asked.
-   Next: plan beads from a change document (`/docver:plan`, when it exists) or by hand
-   with `bd create --spec-id docver:<set>/<path>#<section>`.
+   Next: offer the change documents with no beads (status proposed, ready or
+   in-progress; `beads_for_doc`) and run `/docver:plan` on the one the user picks.
 
 ## Rules
 

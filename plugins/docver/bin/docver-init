@@ -6,6 +6,11 @@
   docver-init link <set>[,<set>...] [--database D --prefix P] [--transcripts on|index|off]
                                           write .docver.yaml
   docver-init agents                      write or refresh the docver block in AGENTS.md
+  docver-init bead --set S --doc PATH --sha COMMIT --title T [--section SLUG] [--item TEXT]
+                   [--type task] [--parent ID] [--after ID,..] [--priority 2]
+                   [--acceptance TEXT] [--labels a,b] [--dry-run]
+                                          create a bead pointing into docver, or name the one
+                                          that already does (same spec_id and item)
 
 Every command checks first and does only what's missing, so running it again is safe.
 Nothing here talks to docver: the skill does that through the docs MCP. Connection
@@ -383,6 +388,88 @@ def cmd_agents():
         print(note)
 
 
+def spec_id(set_, doc, section=None):
+    return f"docver:{set_}/{doc}" + (f"#{section}" if section else "")
+
+
+def find_bead(repo, sid, item, btype):
+    """The bead already made for this spec_id and item (an epic: the one without an item)."""
+    base = sid.split("#", 1)[0]
+    beads = bd(repo, "list", "--spec", base, "--all", "--json", "--limit", "0", timeout=60)
+    if beads is None:
+        die("bd list failed: is the Dolt server reachable?")
+    for b in beads:
+        if b.get("spec_id") != sid or b.get("status") == "tombstone":
+            continue
+        meta = b.get("metadata") or {}
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except ValueError:
+                meta = {}
+        if (meta.get("docver_item") or "") != (item or ""):
+            continue
+        if not item and btype == "epic" and b.get("issue_type") != "epic":
+            continue
+        return b
+    return None
+
+
+def cmd_bead(args):
+    import argparse
+    ap = argparse.ArgumentParser(prog="docver-init bead")
+    ap.add_argument("--set", required=True)
+    ap.add_argument("--doc", required=True, help="path in the set, e.g. changes/x.md")
+    ap.add_argument("--section", help="the heading's anchor slug, as resolve_ref gives it")
+    ap.add_argument("--sha", required=True, help="the set's commit the plan was read at")
+    ap.add_argument("--title", required=True)
+    ap.add_argument("--item", help="the task item's text, so the bead is found again")
+    ap.add_argument("--type", default="task", choices=["task", "epic", "feature", "bug", "chore"])
+    ap.add_argument("--parent")
+    ap.add_argument("--after", default="", help="beads this one waits for, comma-separated")
+    ap.add_argument("--priority", default="2")
+    ap.add_argument("--acceptance")
+    ap.add_argument("--labels", default="")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(args)
+    if not SLUG.match(a.set):
+        die("--set: a doc set slug", 2)
+    if not re.match(r"^[0-9a-f]{7,40}$", a.sha):
+        die("--sha: the commit from read_doc, list_docs or resolve_ref", 2)
+    if a.doc.startswith("/") or ".." in a.doc.split("/") or not a.doc.endswith(".md"):
+        die("--doc: a .md path in the set", 2)
+    if a.section and not re.match(r"^[a-z0-9][a-z0-9_-]*$", a.section):
+        die("--section: an anchor slug (lowercase, digits, - and _)", 2)
+    repo = root()
+    if not beads_meta(repo):
+        die("no .beads/ here: docver-init beads first")
+    sid = spec_id(a.set, a.doc, a.section)
+    found = find_bead(repo, sid, a.item, a.type)
+    if found:
+        print(json.dumps({"id": found["id"], "created": False, "status": found.get("status"), "spec_id": sid}))
+        return
+    meta = {"docver_sha": a.sha}
+    if a.item:
+        meta["docver_item"] = a.item
+    cmd = ["bd", "create", a.title, "-t", a.type, "-p", a.priority, "--spec-id", sid,
+           "--metadata", json.dumps(meta), "--silent"]
+    if a.parent:
+        cmd += ["--parent", a.parent]
+    after = [x.strip() for x in a.after.split(",") if x.strip()]
+    if after:
+        cmd += ["--deps", ",".join(f"blocked-by:{x}" for x in after)]
+    if a.acceptance:
+        cmd += ["--acceptance", a.acceptance]
+    if a.labels:
+        cmd += ["--labels", a.labels]
+    if a.dry_run:
+        print(json.dumps({"dry_run": True, "spec_id": sid, "metadata": meta, "command": cmd[:3] + ["…"]}))
+        return
+    out = run(cmd, cwd=repo, timeout=60).stdout.strip().splitlines()
+    bid = out[-1].strip() if out else ""
+    print(json.dumps({"id": bid, "created": True, "spec_id": sid}))
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip())
@@ -397,6 +484,8 @@ def main(argv):
         cmd_link(args[0], opts.get("--database"), opts.get("--prefix"), opts.get("--transcripts"))
     elif cmd == "agents" and not args:
         cmd_agents()
+    elif cmd == "bead":
+        cmd_bead(args)
     else:
         die("usage: docver-init status [--brief] [--json] | beads <database> <prefix> | link <sets> [--database D --prefix P --transcripts T] | agents", 2)
 
