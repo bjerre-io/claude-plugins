@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""docver-sessions: upload Claude Code sessions to docver (docver set, changes/agent-runs.md,
+4. Transcripts), so each bead shows the sessions that worked it and what they cost.
+
+  docver-sessions login                 save your personal docver token (from the web app:
+                                        design.bjerre.io/tokens), read without echo
+  docver-sessions upload --hook         the SessionEnd hook: hook JSON on stdin; uploads in
+                                        the background and returns at once
+  docver-sessions upload FILE.jsonl     upload one session now (prints what it sent)
+  docver-sessions catchup [--hook]      sessions that never ended (closed terminal, crash):
+                                        quiet for an hour and changed since their last upload
+  docver-sessions backfill [--days N] [--dry-run]
+                                        every session under ~/.claude/projects (default 365 days)
+
+What is sent depends on the repo's .docver.yaml `transcripts:`
+  on     the index (agent, models, times, turns, token usage per response, the beads it
+         claimed and closed, words that look like bead ids) and the transcript: user and
+         assistant lines only, redacted
+  index  the index only, no text (the default for a repo with secrets/ or .sops.yaml)
+  off    nothing (also: a repo without .docver.yaml)
+Redaction: known secret shapes become [redacted], and whatever a tool read from secrets/
+or /dev/shm is dropped whole. docver redacts again before storing.
+
+Settings: DOCVER_API (default https://api.bjerre.io/docver/api/v1); the token in
+~/.config/docver/token (mode 600). Without a token nothing is uploaded.
+"""
+import getpass
+import gzip
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+API = os.environ.get("DOCVER_API", "https://api.bjerre.io/docver/api/v1").rstrip("/")
+TOKEN_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "docver" / "token"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "docver"
+STATE = STATE_DIR / "sessions.json"
+LOG = STATE_DIR / "sessions.log"
+PROJECTS = Path.home() / ".claude" / "projects"
+QUIET = 3600  # catchup: a session file untouched this long is taken as ended
+
+SECRETS = [
+    re.compile(r"(?i)https?://hc-ping\.com/[A-Za-z0-9_/-]+"),
+    re.compile(r"AGE-SECRET-KEY-1[0-9A-Z]{20,}"),
+    re.compile(r"dvp_[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{40,}"),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+]
+ASSIGNMENT = re.compile(r"""(?i)\b(password|passwd|secret|token|api[_-]?key)(\\?["']?\s*[:=]\s*\\?["']?)[^\s"'\\]{8,}""")
+SECRET_PATHS = re.compile(r"(?:^|[\s'\"=/])(?:secrets/|/dev/shm/|\.config/docver/token)")
+BEAD_ID = re.compile(r"\b[a-z][a-z0-9_]{0,15}-[a-z0-9]{2,8}(?:\.[0-9]{1,3}){0,3}\b")
+BD_CLAIM = re.compile(r"\bbd\s+(?:update|reclaim)\b([^\n;&|]*)")
+BD_CLOSE = re.compile(r"\bbd\s+close\b([^\n;&|]*)")
+
+
+def redact(s):
+    for r in SECRETS:
+        s = r.sub("[redacted]", s)
+    return ASSIGNMENT.sub(r"\1\2[redacted]", s)
+
+
+def log(msg):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(time.strftime("%Y-%m-%dT%H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+
+def token():
+    try:
+        return TOKEN_FILE.read_text().strip()
+    except OSError:
+        return ""
+
+
+def load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st))
+    tmp.replace(STATE)
+
+
+def repo_policy(cwd):
+    """(repo name, transcripts policy) for a session's working directory."""
+    try:
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        top = ""
+    root = Path(top or cwd)
+    cfg = root / ".docver.yaml"
+    if not cfg.is_file():
+        return root.name, "off"
+    policy = None
+    for line in cfg.read_text().splitlines():
+        m = re.match(r"\s*transcripts\s*:\s*(\w+)", line)
+        if m:
+            policy = m.group(1)
+    if policy not in ("on", "index", "off"):
+        policy = "index" if (root / "secrets").is_dir() or (root / ".sops.yaml").exists() else "on"
+    if policy == "on" and ((root / "secrets").is_dir() or (root / ".sops.yaml").exists()):
+        policy = "index"  # a repo holding secrets is never uploaded as text
+    return root.name, policy
+
+
+def ts(line):
+    return line.get("timestamp")
+
+
+def content_blocks(msg):
+    c = (msg or {}).get("message", {}).get("content")
+    if isinstance(c, str):
+        return [{"type": "text", "text": c}]
+    return c if isinstance(c, list) else []
+
+
+def ids_in(text):
+    return BEAD_ID.findall(text or "")
+
+
+def read_session(path):
+    """Read a session and its subagents: (index, kept lines as text)."""
+    files = [Path(path)]
+    sub = Path(str(path)[: -len(".jsonl")]) / "subagents"
+    if sub.is_dir():
+        files += sorted(sub.glob("*.jsonl"))
+    msgs = {}  # message id → usage entry (each response once)
+    first = last = None
+    turns = 0
+    cwd = sid = ""
+    beads = {}  # bead id → {from_at, to_at}
+    mentions = set()
+    secret_tools = set()
+    kept = []
+    for f in files:
+        try:
+            fh = open(f, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for raw in fh:
+                try:
+                    line = json.loads(raw)
+                except ValueError:
+                    continue
+                t = line.get("type")
+                if t not in ("user", "assistant"):
+                    continue
+                at = ts(line)
+                if at:
+                    first = at if first is None or at < first else first
+                    last = at if last is None or at > last else last
+                cwd = cwd or line.get("cwd", "")
+                sid = sid or (line.get("sessionId", "") if f == files[0] else "")
+                blocks = content_blocks(line)
+                if t == "user" and not line.get("isSidechain") and not line.get("isMeta") and any(b.get("type") == "text" for b in blocks):
+                    turns += 1
+                if t == "assistant":
+                    m = line.get("message", {})
+                    u = m.get("usage") or {}
+                    mid = m.get("id") or line.get("uuid")
+                    if u and mid:
+                        cc = u.get("cache_creation") or {}
+                        w1h = cc.get("ephemeral_1h_input_tokens", 0) or 0
+                        w5m = cc.get("ephemeral_5m_input_tokens")
+                        if w5m is None:
+                            w5m = (u.get("cache_creation_input_tokens", 0) or 0) - w1h
+                        msgs[mid] = {
+                            "at": at, "model": m.get("model", ""),
+                            "input": u.get("input_tokens", 0) or 0, "output": u.get("output_tokens", 0) or 0,
+                            "cache_write_5m": max(w5m, 0), "cache_write_1h": w1h,
+                            "cache_read": u.get("cache_read_input_tokens", 0) or 0,
+                            "fast": u.get("speed") == "fast",
+                        }
+                drop = False
+                for b in blocks:
+                    bt = b.get("type")
+                    if bt == "text":
+                        mentions.update(ids_in(b.get("text")))
+                    elif bt == "tool_use":
+                        inp = json.dumps(b.get("input", {}))
+                        mentions.update(ids_in(inp))
+                        if SECRET_PATHS.search(inp):
+                            secret_tools.add(b.get("id"))
+                        name = b.get("name", "")
+                        cmd = (b.get("input") or {}).get("command", "") if name == "Bash" else ""
+                        claimed, closed = [], []
+                        for m in BD_CLAIM.finditer(cmd):
+                            if "--claim" in m.group(1) or "in_progress" in m.group(1):
+                                claimed += ids_in(m.group(1))
+                        for m in BD_CLOSE.finditer(cmd):
+                            closed += ids_in(m.group(1))
+                        bid = (b.get("input") or {}).get("id", "")
+                        if name.endswith("__bead_claim") and bid:
+                            claimed.append(bid)
+                        if name.endswith("__bead_close") and bid:
+                            closed.append(bid)
+                        for i in claimed:
+                            e = beads.setdefault(i, {"from_at": at, "to_at": None})
+                            e["from_at"] = min(e["from_at"] or at, at)
+                        for i in closed:
+                            e = beads.setdefault(i, {"from_at": at, "to_at": None})
+                            e["to_at"] = at
+                    elif bt == "tool_result" and b.get("tool_use_id") in secret_tools:
+                        b["content"] = "[redacted: read from a secrets path]"
+                        drop = True
+                if drop:
+                    line["message"]["content"] = blocks
+                kept.append(redact(json.dumps(line, ensure_ascii=False)))
+    sid = sid or Path(path).stem
+    index = {
+        "id": sid, "agent": "claude-code", "started_at": first, "ended_at": last, "turns": turns,
+        "messages": [m for m in msgs.values() if m["at"]],
+        "beads": [{"bead_id": i, "how": "claim", "from_at": e["from_at"], "to_at": e["to_at"]} for i, e in beads.items() if e["from_at"]],
+        "mentions": sorted(mentions)[:5000],
+    }
+    return index, cwd, kept
+
+
+def call(method, path, body, ctype, tok):
+    req = urllib.request.Request(API + path, data=body, method=method, headers={
+        "Authorization": "Bearer " + tok, "Content-Type": ctype, "User-Agent": "docver-sessions/1"})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        return r.status, r.read()
+
+
+def upload(path, verbose=False):
+    tok = token()
+    if not tok:
+        log("no token in %s: nothing uploaded (docver-sessions login)" % TOKEN_FILE)
+        if verbose:
+            print("no token: run docver-sessions login", file=sys.stderr)
+        return False
+    index, cwd, kept = read_session(path)
+    if not index["started_at"]:
+        return True  # empty session
+    repo, policy = repo_policy(cwd or str(Path.home()))
+    if policy == "off":
+        if verbose:
+            print("%s: transcripts off for %s" % (index["id"], repo))
+        return True
+    index["repo"] = repo
+    index["index_only"] = policy == "index"
+    try:
+        st, _ = call("POST", "/sessions", json.dumps(index).encode(), "application/json", tok)
+        sent = "index"
+        if policy == "on":
+            body = gzip.compress(("\n".join(kept) + "\n").encode(), 9)
+            call("PUT", "/sessions/%s/transcript" % index["id"], body, "application/gzip", tok)
+            sent = "index and transcript (%d KiB gzipped)" % (len(body) // 1024)
+    except urllib.error.HTTPError as e:
+        log("%s: %s %s" % (index["id"], e.code, e.read()[:300].decode(errors="replace")))
+        if verbose:
+            print("%s: HTTP %s" % (index["id"], e.code), file=sys.stderr)
+        return False
+    except (urllib.error.URLError, OSError) as e:
+        log("%s: %s" % (index["id"], e))
+        return False
+    log("%s (%s): %s" % (index["id"], repo, sent))
+    if verbose:
+        print("%s (%s, %s): %s, %d responses, %d claimed beads" % (index["id"], repo, policy, sent, len(index["messages"]), len(index["beads"])))
+    st = load_state()
+    st[str(path)] = os.path.getmtime(path)
+    save_state(st)
+    return True
+
+
+def detach():
+    """Fork into the background so the hook returns at once (SessionEnd waits for it)."""
+    if os.fork() > 0:
+        os._exit(0)
+    os.setsid()
+    if os.fork() > 0:
+        os._exit(0)
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+
+
+def sessions(days):
+    cutoff = time.time() - days * 86400
+    for f in PROJECTS.glob("*/*.jsonl"):
+        try:
+            if f.stat().st_mtime >= cutoff:
+                yield f
+        except OSError:
+            pass
+
+
+def catchup():
+    st = load_state()
+    now = time.time()
+    for f in sessions(30):
+        m = f.stat().st_mtime
+        if now - m > QUIET and st.get(str(f), 0) < m:
+            upload(f)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "login":
+        t = getpass.getpass("docver token (dvp_…, from design.bjerre.io/tokens): ").strip()
+        if not t.startswith("dvp_"):
+            print("that isn't a docver token", file=sys.stderr)
+            return 1
+        TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(t + "\n")
+        os.chmod(TOKEN_FILE, 0o600)
+        print("saved to %s" % TOKEN_FILE)
+        return 0
+    if cmd == "upload" and rest[:1] == ["--hook"]:
+        try:
+            hook = json.load(sys.stdin)
+        except ValueError:
+            return 0
+        path = hook.get("transcript_path")
+        if path and os.path.isfile(path) and token():
+            detach()
+            upload(path)
+        return 0
+    if cmd == "upload" and rest:
+        return 0 if all(upload(p, verbose=True) for p in rest) else 1
+    if cmd == "catchup":
+        if rest[:1] == ["--hook"]:
+            sys.stdin.read()
+            if not token():
+                return 0
+            detach()
+        catchup()
+        return 0
+    if cmd == "backfill":
+        days = 365
+        if "--days" in rest:
+            days = int(rest[rest.index("--days") + 1])
+        files = sorted(sessions(days), key=lambda f: f.stat().st_mtime)
+        if "--dry-run" in rest:
+            for f in files:
+                index, cwd, _ = read_session(f)
+                repo, policy = repo_policy(cwd or str(Path.home()))
+                print("%s  %-14s %-5s %4d responses  %d claims" % (index["id"], repo, policy, len(index["messages"]), len(index["beads"])))
+            return 0
+        bad = sum(0 if upload(f, verbose=True) else 1 for f in files)
+        return 1 if bad else 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
